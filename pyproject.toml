@@ -1,0 +1,31 @@
+# The project's description, in the form Python tools read. The checker itself is one file,
+# weights_safety_check.py, and needs nothing but Python: "dependencies" below is empty and has
+# to stay empty. The build-system part is used only by someone who chooses to install it with
+# pip, which then fetches setuptools to do the installing; running the file needs none of it.
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "weights-safety-check"
+version = "0.1.0"
+description = "Checks local AI model files (GGUF, safetensors and the files that come with them) for signs of tampering."
+readme = "README.md"
+requires-python = ">=3.8"
+dependencies = []
+keywords = ["gguf", "safetensors", "model weights", "security", "chat template"]
+classifiers = [
+    "Environment :: Console",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Security",
+]
+
+[project.scripts]
+weights-safety-check = "weights_safety_check:main"
+
+[tool.setuptools]
+py-modules = ["weights_safety_check"]

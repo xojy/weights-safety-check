@@ -1,0 +1,15 @@
+# macOS
+.DS_Store
+
+# Python
+__pycache__/
+*.py[cod]
+
+# what building or installing leaves behind
+build/
+dist/
+*.egg-info/
+
+# virtual environments
+.venv/
+venv/
