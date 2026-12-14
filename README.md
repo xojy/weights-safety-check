@@ -1,6 +1,18 @@
 # weights-safety-check
 
-Checks AI model files you've downloaded, before you load them, for signs of tampering: headers built to attack the program that loads them, data hidden where none belongs, and chat templates that carry commands or hidden instructions.
+**Scan AI model files for tampering before you load them.** It checks the GGUF and safetensors models you've downloaded, from Hugging Face or anywhere else, and the configs, tokenizers and chat templates that come with them.
+
+![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-blue) ![No dependencies](https://img.shields.io/badge/dependencies-none-brightgreen) ![macOS and Linux](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey) ![MIT license](https://img.shields.io/badge/license-MIT-green)
+
+![The report for a folder of example model files, two of them tampered with](docs/report.svg)
+
+A model file is more than numbers. The app that loads it trusts its header, and runs its chat template as a small program around every message. Both have been used in real attacks (see [Background](#background)). This looks for:
+
+- **Headers built to break into the loader**, the way llama.cpp has been attacked.
+- **Hidden data**: bytes after the model data, between tensors, or in the padding.
+- **Poisoned chat templates**: shell commands, prompt injection, text in invisible characters, branches that fire on words in your message.
+- **Configs that make the loader run Python code.**
+- **Programs, archives and scripts buried in the weights**, with `--deep`.
 
 It only reads. It changes nothing, connects to nothing, and runs nothing from the files it checks. It is one Python file with no dependencies.
 
@@ -12,12 +24,15 @@ Needs macOS or Linux and Python 3.8 or newer. There's nothing to install.
 python3 -I weights_safety_check.py ~/models            # a folder and everything under it
 python3 -I weights_safety_check.py model.gguf          # one file
 python3 -I weights_safety_check.py --deep ~/models     # also read every byte of the model data
+python3 -I weights_safety_check.py --deep --jobs 1 ~/models    # the same, on a hard disk
 ```
 
 - Several folders and files can be given at once.
 - `-I` keeps Python to its own standard library, so nothing in your environment can change what the script does.
-- `--deep` takes around half an hour per terabyte on four cores, depending on the processor and the disk.
-- Exit code: `0` nothing to look at, `1` something needs a look, `2` nothing was checked (wrong arguments, a missing path, or no file of a kind it reads).
+- `--deep` takes around half an hour per terabyte on four cores, depending on the processor and the disk. It reads with one reader per processor core; `--jobs N` sets another number.
+- On a hard disk, use `--jobs 1`. Several readers make the disk jump back and forth, which is slower and can make the whole computer sluggish.
+- Ctrl-C stops it at once. A run that was stopped reports no result.
+- Exit code: `0` nothing to look at, `1` something needs a look, `2` nothing was checked (wrong arguments, a missing path, or no file of a kind it reads), `130` stopped before it finished.
 
 ## What it checks
 
@@ -141,7 +156,7 @@ It isn't an antivirus, and a clean result isn't a guarantee. It doesn't run on W
   1 file to look at
 ```
 
-On a terminal the report is in color, and `--deep` shows how far it has read, how fast, and how long is left. Piped to a file or another program it is plain text, as above; `NO_COLOR=1` gives plain text on a terminal too.
+On a terminal the report is in color, and while it runs a line shows which file it is on and, with `--deep`, how far it has read, how fast, and how long is left. Piped to a file or another program it is plain text, as above; `NO_COLOR=1` gives plain text on a terminal too.
 
 A file listed isn't proof of malware: it's something to look at before you load it. Invisible and control characters are printed as `<U+XXXX>` codes, so nothing from a file can hide in the output or steer your terminal.
 
@@ -180,5 +195,6 @@ These parts of the script need updating as things change:
 - `KNOWN_BAD`: accounts named in public reports.
 - `COMMANDS`, `INJECT`, `TRIGGER`, `ESCAPE`, `HIDDEN`: what it looks for in templates and header text.
 - `DEEP`: what `--deep` looks for. Each entry adds about 8% to the time.
+- `docs/report.svg`: the picture at the top, drawn from a run on example files. Replace it when the report's look changes.
 
 When a check changes, change its test in `tests/test_checks.py`. The script has to stay plain ASCII, valid on Python 3.8 and free of dependencies; the tests check all three.

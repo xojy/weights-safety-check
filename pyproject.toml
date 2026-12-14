@@ -14,7 +14,7 @@ description = "Checks local AI model files (GGUF, safetensors and the files that
 readme = "README.md"
 requires-python = ">=3.8"
 dependencies = []
-keywords = ["gguf", "safetensors", "model weights", "security", "chat template"]
+keywords = ["gguf", "safetensors", "llm", "model weights", "security", "malware", "chat template", "prompt injection", "llama.cpp", "hugging face"]
 classifiers = [
     "Environment :: Console",
     "Operating System :: MacOS",

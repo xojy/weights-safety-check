@@ -3,11 +3,12 @@
 
     python3 -I weights_safety_check.py <folder or file>...          checks them, and all under a folder
     python3 -I weights_safety_check.py --deep <folder or file>...   also reads every byte of the model data
+    python3 -I weights_safety_check.py --deep --jobs 1 <...>        the same with one reader, for hard disks
 
 It only reads: it changes nothing, connects to nothing and runs nothing from the files. It is
 this one file and uses only Python's standard library (3.8 or newer), on Mac and Linux; -I
 keeps Python from loading anything else. Exit code: 0 nothing to look at, 1 something needs a
-look, 2 nothing was checked.
+look, 2 nothing was checked, 130 stopped before it finished (Ctrl-C stops it at once).
 
 Files are chosen by their extension. What each kind is checked for:
 
@@ -33,9 +34,9 @@ In chat templates: commands (Windows, Mac, Linux, shell, script languages), web 
 that reaches into Python, invisible characters, instructions to ignore instructions or keep
 things from the user, branches on what your message says, long encoded blobs.
 
-Files of other kinds are counted and not opened. The report is in color on a terminal (NO_COLOR
-turns that off) and plain when piped. README.md says why each kind is checked and lists
-everything looked for.
+Files of other kinds are counted and not opened. On a terminal a line shows what is being
+checked or read while it runs, and the report is in color (NO_COLOR turns that off); piped, the
+report is plain. README.md says why each kind is checked and lists everything looked for.
 """
 
 import grp
@@ -45,10 +46,12 @@ import os
 import pwd
 import re
 import shutil
+import signal
 import stat
 import struct
 import sys
 import textwrap
+import threading
 import time
 
 # ggml tensor types: elements per block, bytes per block (as in llama.cpp of 14 December 2026).
@@ -781,16 +784,34 @@ DEEP = [
     (b"\x06system", "a pickled command", lambda b, i: b[max(0, i - 16):i].endswith(PICKLE_MODULES)),
     (b"\nsystem\n", "a pickled command", lambda b, i: b[max(0, i - 16):i].endswith(PICKLE_MODULES)),
 ]
-CHUNK, OVERLAP, PIECE = 64 << 20, 64, 2 << 30
+CHUNK, OVERLAP, PIECE = 64 << 20, 64, 256 << 20
 # What a header holds as a matter of course (in its vocabulary and its templates), so that it's
 # looked for in the model data only. Programs and archives are looked for in the header too.
 NOT_IN_HEADER = ("a script", "PowerShell text", "osascript text")
 
 
-def deep_scan(job):
-    """(path, [(what, where)]) for the things in DEEP found in one piece of a file, the first
-    of each: from start to end, and a little past it, so nothing is missed where two pieces
-    meet. data is where the file's header ends and its model data starts."""
+STARTED_BY = None   # in a reader started beside the main process: that process
+
+
+def reader_start():
+    """In each reader started beside the main process. Ctrl-C is the main process's to answer:
+    it stops the readers itself, at once. A reader also notes who started it, and stops reading
+    if that process is gone."""
+    global STARTED_BY
+    STARTED_BY = os.getppid()
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    for name in ("SIGTERM", "SIGHUP"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), signal.SIG_DFL)
+    if hasattr(signal, "pthread_sigmask") and hasattr(signal, "SIGHUP"):
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, [signal.SIGHUP])     # held back while it was starting
+
+
+def deep_scan(job, tell=None):
+    """(path, [(what, where)], bytes read) for the things in DEEP found in one piece of a file,
+    the first of each: from start to end, and a little past it, so nothing is missed where two
+    pieces meet. data is where the file's header ends and its model data starts. tell, if given,
+    is called with how far the reading has come."""
     path, start, end, data = job
     found, done = {}, set()
     try:
@@ -798,6 +819,8 @@ def deep_scan(job):
             f.seek(start)
             pos, tail = start, b""
             while pos < end + OVERLAP:
+                if STARTED_BY and os.getppid() != STARTED_BY:
+                    break   # the run was killed: nobody is waiting for this
                 chunk = f.read(min(CHUNK, end + OVERLAP - pos))
                 if not chunk:
                     break
@@ -813,48 +836,70 @@ def deep_scan(job):
                             break
                         i = buf.find(sig, i + 1)
                 tail, pos = buf[-OVERLAP:], pos + len(chunk)
+                if tell:
+                    tell(pos)
     except OSError as e:
-        return path, [(f"couldn't be read through: {e}", -1)]
-    return path, list(found.items())
+        return path, [(f"couldn't be read through: {e}", -1)], end - start
+    return path, list(found.items()), end - start
 
 
-def run_deep(files):
-    """{path: [(what, where)]}: files cut into pieces, which all the processor's cores share.
-    files: (path, where its model data starts). On a terminal, it says how far it has read."""
+def run_deep(files, readers, status):
+    """({path: [(what, where)]}, the number of readers used): files cut into pieces, read by as
+    many readers as asked for and as there are pieces. files: (path, where its model data
+    starts). status is told how far the reading has come."""
     jobs = [(p, a, min(a + PIECE, os.path.getsize(p)), data) for p, data in files
             for a in range(0, max(1, os.path.getsize(p)), PIECE)]
-    total, started, look = sum(j[2] - j[1] for j in jobs), time.monotonic(), Look(sys.stderr)
-    live = hasattr(sys.stderr, "isatty") and sys.stderr.isatty()
+    total, started = sum(j[2] - j[1] for j in jobs), time.monotonic()
 
-    def say(done):
-        if live:
-            sys.stderr.write("\r" + progress(look, done, total, time.monotonic() - started) + "\x1b[K")
-            sys.stderr.flush()
+    def show(done, path):
+        status.say(progress(status.look, done, total, time.monotonic() - started), shown(os.path.basename(path)))
 
-    def gather(results):
+    def gather(pieces):
         got, done = [], 0
-        say(0)
-        for job, result in zip(jobs, results):
-            got.append(result)
-            done += job[2] - job[1]
-            say(done)
+        for job in pieces:
+            # A reader beside this process reports when its piece is done; this process, reading
+            # alone, reports as it goes.
+            path, found, size = job if pool else deep_scan(job, lambda pos: show(done + min(pos, job[2]) - job[1], job[0]))
+            got.append((path, found))
+            done += size
+            show(done, path)
         return got
 
+    pool, readers = None, max(1, min(readers, len(jobs)))
     try:
-        from concurrent.futures import ProcessPoolExecutor
-        with ProcessPoolExecutor() as ex:
-            results = gather(ex.map(deep_scan, jobs))
-    except (ImportError, OSError, RuntimeError):
-        results = gather(map(deep_scan, jobs))
-    if live:
-        sys.stderr.write("\r\x1b[K")
+        if readers > 1:
+            status.stop()   # nothing is being drawn while the readers are started
+            # Ctrl-C and the terminal closing are held back until the readers are up, and answered
+            # then: a reader hit while it is still starting dies with an error message of its own.
+            held = [getattr(signal, n) for n in ("SIGINT", "SIGHUP") if hasattr(signal, n)] if hasattr(signal, "pthread_sigmask") else []
+            try:
+                import multiprocessing
+                for step in (multiprocessing.Lock, lambda: multiprocessing.Pool(readers, reader_start)):
+                    # Held back twice: making the first lock starts multiprocessing's own helper
+                    # process, which lets Ctrl-C through again once it is up.
+                    if held:
+                        signal.pthread_sigmask(signal.SIG_BLOCK, held)
+                    pool = step()
+            except (ImportError, OSError):
+                readers = 1     # nothing to share the work with on this system: one reader does it all
+            finally:
+                if held:
+                    signal.pthread_sigmask(signal.SIG_UNBLOCK, held)
+            status.start()
+        status.say(progress(status.look, 0, total, 0))
+        # One reader goes through the files from end to end, which is what a hard disk wants.
+        results = gather(pool.imap_unordered(deep_scan, jobs) if pool else jobs)
+    finally:
+        if pool:
+            pool.terminate()    # at once, whether the run is done or was stopped
+            pool.join()
     out = {}
     for path, found in results:
         for what, at in found:
             have = dict(out.setdefault(path, []))
             if what not in have or at < have[what]:
                 out[path] = [(w, a) for w, a in out[path] if w != what] + [(what, at)]
-    return {p: sorted(f, key=lambda x: x[1]) for p, f in out.items()}
+    return {p: sorted(f, key=lambda x: x[1]) for p, f in out.items()}, readers
 
 
 # ---------- the run ----------
@@ -933,6 +978,71 @@ class Look:
         return fancy if self.fancy else plain
 
 
+PAINT = re.compile("\x1b\\[[0-9;]*m")
+
+
+class Status:
+    """One line on the terminal, redrawn in place, that says what is being done, with a mark in
+    front that turns so the run is seen to be alive. It is drawn on stderr, so it never gets into
+    a report that is piped on, and not at all where stderr isn't a terminal."""
+
+    FANCY, PLAIN = "\u280b\u2819\u2839\u2838\u283c\u2834\u2826\u2827\u2807\u280f", "|/-\\"
+
+    def __init__(self, stream=None):
+        self.stream = stream or sys.stderr
+        self.look = Look(self.stream)
+        self.live = hasattr(self.stream, "isatty") and self.stream.isatty() and os.environ.get("TERM") != "dumb"
+        self.said, self.thread, self.done = ("", ""), None, threading.Event()
+
+    def say(self, text, name=""):
+        """text is shown whole, and after it as much of the end of name as the line has room for."""
+        self.said = (text, name)
+
+    def start(self):
+        if self.live and not self.thread:
+            self.done.clear()
+            self.thread = threading.Thread(target=self.turn, daemon=True)
+            self.thread.start()
+
+    def line(self, mark):
+        text, name = self.said
+        try:
+            columns = os.get_terminal_size(self.stream.fileno()).columns
+        except (AttributeError, OSError, ValueError):
+            columns = 0
+        columns = columns or shutil.get_terminal_size((80, 24)).columns     # a terminal that doesn't say
+        name = fit(name, columns - 7 - len(PAINT.sub("", text)))
+        # Line wrapping is off while it's drawn: on a narrow terminal it's cut short, not spilled.
+        return ("\r\x1b[?7l  " + self.look.paint(mark, CYAN, BOLD) + " " + text
+                + ("  " + self.look.paint(name, DIM) if name else "") + "\x1b[K\x1b[?7h")
+
+    def turn(self):
+        marks, i = self.look.sign(self.FANCY, self.PLAIN), 0
+        try:
+            while not self.done.wait(0.1):
+                self.stream.write(self.line(marks[i % len(marks)]))
+                self.stream.flush()
+                i += 1
+        except (OSError, ValueError):
+            pass    # the terminal is gone
+
+    def stop(self):
+        if self.thread:
+            self.done.set()
+            self.thread.join()
+            self.thread = None
+            try:
+                self.stream.write("\r\x1b[K")
+                self.stream.flush()
+            except (OSError, ValueError):
+                pass
+
+
+def fit(text, room):
+    """text, or its end, in at most `room` characters."""
+    return text if len(text) <= room else "" if room < 16 else "..." + text[-(room - 3):]
+
+
 def amount(n):
     """A number of bytes, as it's said."""
     for unit, size in (("TB", 1e12), ("GB", 1e9), ("MB", 1e6), ("KB", 1e3)):
@@ -968,14 +1078,16 @@ def bar(look, clean, flagged, cells=30):
 
 
 def progress(look, done, total, seconds):
-    """A line saying how far --deep has read."""
-    cells = 24
+    """A line saying how far --deep has read, short enough for a terminal 80 wide."""
+    cells = 16
     full = cells * done // total if total else cells
     line = look.paint(look.sign("\u2588", "#") * full, CYAN) + look.paint(look.sign("\u2591", ".") * (cells - full), DIM)
     rate = done / seconds if seconds > 0 else 0
-    left = f"  about {lasted((total - done) / rate)} left" if rate and (total - done) / rate >= 1 else ""
+    left = (total - done) / rate if rate else 0
+    left = f"  {lasted(left) if left < 120 else str(round(left / 60)) + ' min'} left" if left >= 1 else ""
     percent = 100 * done // total if total else 100
-    return f"  reading  {line}  {percent:3d}%  {amount(done)} of {amount(total)}  {amount(int(rate))}/s{left}"
+    return (f"{look.paint('reading', CYAN)}  {line}  {percent:3d}%  {amount(done)} of {amount(total)}"
+            + (f"  {amount(int(rate))}/s" if rate else "") + left)
 
 
 def draw_findings(look, entries):
@@ -999,17 +1111,57 @@ def draw_findings(look, entries):
                 print("      " + (look.paint(look.sign("\u2022", "-"), YELLOW) if i == 0 else " ") + " " + line)
 
 
-USAGE = """usage: python3 weights_safety_check.py [--deep] <folder or file>...
+USAGE = """usage: python3 weights_safety_check.py [--deep [--jobs N]] <folder or file>...
   checks the files given, and those under the folders given, that are of these kinds:
   .gguf, .gguf_file, .safetensors, .json, .jinja, .tiktoken, .wav, .txt, .md
-  --deep also reads every byte of the model data"""
+  --deep     also reads every byte of the model data, with one reader for each processor core
+  --jobs N   reads with N readers instead; on a hard disk use --jobs 1, as readers there get
+             in each other's way"""
 
 
 def main():
-    args = sys.argv[1:]
-    deep = "--deep" in args
-    args = [a for a in args if a != "--deep"]
-    if not args or any(a.startswith("-") for a in args):
+    """Runs the check, and stops cleanly, readers and all, when told to: by Ctrl-C, by the
+    terminal closing, or by being asked to end."""
+    def stop(signum, frame):
+        raise KeyboardInterrupt
+
+    before = {}
+    for name in ("SIGTERM", "SIGHUP"):
+        try:
+            before[getattr(signal, name)] = signal.signal(getattr(signal, name), stop)
+        except (AttributeError, ValueError):
+            pass    # no such signal here, or not the main thread: the default stays
+    try:
+        return run(sys.argv[1:])
+    except KeyboardInterrupt:
+        try:
+            print("\n  " + Look(sys.stderr).paint("stopped before it finished: there is no result", YELLOW, BOLD), file=sys.stderr)
+        except OSError:
+            pass
+        return 130
+    finally:
+        for number, handler in before.items():
+            signal.signal(number, handler)
+
+
+def run(given):
+    deep, readers, args = False, os.cpu_count() or 1, []
+    given = iter(given)
+    for a in given:
+        if a == "--deep":
+            deep = True
+        elif a == "--jobs" or a.startswith("--jobs="):
+            n = a[7:] if "=" in a else next(given, "")
+            if not (n.isdigit() and int(n) >= 1):
+                print(USAGE, file=sys.stderr)
+                return 2
+            readers = int(n)
+        elif a.startswith("-"):
+            args = []
+            break
+        else:
+            args.append(a)
+    if not args:
         print(USAGE, file=sys.stderr)
         return 2
     missing = [a for a in args if not os.path.lexists(a)]
@@ -1022,66 +1174,80 @@ def main():
     except AttributeError:
         pass
     root = os.path.abspath(args[0]) if len(args) == 1 and os.path.isdir(args[0]) else None
-    report, counts, skipped, parts, jobs, links = [], {}, {}, 0, [], 0
-    started, read, look = time.monotonic(), 0, Look(sys.stdout)
+    status = Status()
+    status.say(status.look.paint("looking for files", CYAN))
+    status.start()
+    try:
+        report, counts, skipped, parts, jobs, links = [], {}, {}, 0, [], 0
+        started, read, look = time.monotonic(), 0, Look(sys.stdout)
 
-    for path in walk(args):
-        name = os.path.basename(path)
-        if name.endswith(".part"):
-            parts += 1
-            continue
-        k = kind(name)
-        if os.path.isdir(path):
-            links += 1
-            report.append((path, check_place(path) + ["a folder link: what's in it isn't checked (check it on its own)"]))
-            continue
-        if k is None:
-            ext = os.path.splitext(name)[1].lower() or "(none)"
-            skipped[ext] = skipped.get(ext, 0) + 1
-            continue
-        reasons, opened = [], False
-        try:
-            reasons = check_place(path)
-            if os.path.islink(path) and path not in args:
-                pass   # a link found on the way: where it leads isn't read
-            elif os.path.isfile(path):
-                opened = True
-                reasons += KINDS[k](path)
-            elif os.path.exists(path):
-                reasons.append("not an ordinary file (a pipe, a socket or a device), so it wasn't opened")
-        except Malformed as e:
-            reasons.append(f"malformed header (loaders have been attacked through this): {e}")
-        except Impostor as e:
-            reasons.append(f"not what its name says: {e}")
-        except (Bad, OSError) as e:
-            reasons.append(f"couldn't be read: {e}")
-        except Exception as e:
-            # Whatever a file does to this check, the run goes on and the file is listed.
-            reasons.append(f"the check failed on this file, which wasn't checked through ({type(e).__name__}: {shown(str(e))[:200]})")
-        total, flagged = counts.get(k, (0, 0))
-        counts[k] = (total + 1, flagged + bool(reasons))
-        read += size_of(path) if opened else 0
-        if opened and k in (".gguf", ".gguf_file", ".safetensors", ".wav"):
-            # Model data starts after the header; a file whose header couldn't be read is all data.
-            jobs.append((path, DATA_START.get(path, 0)))
-        report.append((path, reasons))
+        seen = 0
+        for path in walk(args):
+            name = os.path.basename(path)
+            seen += 1
+            if status.live:
+                status.say(status.look.paint("checking", CYAN) + f"  file {seen}", shown(short(os.path.abspath(path), root)))
+            if name.endswith(".part"):
+                parts += 1
+                continue
+            k = kind(name)
+            if os.path.isdir(path):
+                links += 1
+                report.append((path, check_place(path) + ["a folder link: what's in it isn't checked (check it on its own)"]))
+                continue
+            if k is None:
+                ext = os.path.splitext(name)[1].lower() or "(none)"
+                skipped[ext] = skipped.get(ext, 0) + 1
+                continue
+            reasons, opened = [], False
+            try:
+                reasons = check_place(path)
+                if os.path.islink(path) and path not in args:
+                    pass   # a link found on the way: where it leads isn't read
+                elif os.path.isfile(path):
+                    opened = True
+                    reasons += KINDS[k](path)
+                elif os.path.exists(path):
+                    reasons.append("not an ordinary file (a pipe, a socket or a device), so it wasn't opened")
+            except Malformed as e:
+                reasons.append(f"malformed header (loaders have been attacked through this): {e}")
+            except Impostor as e:
+                reasons.append(f"not what its name says: {e}")
+            except (Bad, OSError) as e:
+                reasons.append(f"couldn't be read: {e}")
+            except Exception as e:
+                # Whatever a file does to this check, the run goes on and the file is listed.
+                reasons.append(f"the check failed on this file, which wasn't checked through ({type(e).__name__}: {shown(str(e))[:200]})")
+            total, flagged = counts.get(k, (0, 0))
+            counts[k] = (total + 1, flagged + bool(reasons))
+            read += size_of(path) if opened else 0
+            if opened and k in (".gguf", ".gguf_file", ".safetensors", ".wav"):
+                # Model data starts after the header; a file whose header couldn't be read is all data.
+                jobs.append((path, DATA_START.get(path, 0)))
+            report.append((path, reasons))
 
-    deep_bytes = deep_seconds = 0
-    if deep and jobs:
-        deep_bytes, deep_started = sum(size_of(p) for p, _ in jobs), time.monotonic()
-        print(f"reading every byte of {count(len(jobs), 'model file')} ({amount(deep_bytes)})...", file=sys.stderr)
-        found = run_deep(jobs)
-        deep_seconds = time.monotonic() - deep_started
-        for i, (p, r) in enumerate(report):
-            extra = [f"--deep: it {w}" if at < 0 else
-                     f"inside the {'header' if at < DATA_START.get(p, 0) else 'model data' if p in DATA_START else 'file'}: "
-                     f"{w}, at byte {at}"
-                     for w, at in found.get(p, [])]
-            if extra:
-                if not r:
-                    k = kind(os.path.basename(p))
-                    counts[k] = (counts[k][0], counts[k][1] + 1)
-                report[i] = (p, r + extra)
+        deep_bytes = deep_seconds = 0
+        if deep and jobs:
+            deep_bytes, deep_started = sum(size_of(p) for p, _ in jobs), time.monotonic()
+            readers = min(readers, sum(max(1, -(-size_of(p) // PIECE)) for p, _ in jobs))     # no more than there are pieces
+            status.stop()
+            print(f"reading every byte of {count(len(jobs), 'model file')} ({amount(deep_bytes)}) with {count(readers, 'reader')}..."
+                  + (" (on a hard disk, --jobs 1 is faster)" if readers > 1 else ""), file=sys.stderr)
+            status.start()
+            found, readers = run_deep(jobs, readers, status)
+            deep_seconds = time.monotonic() - deep_started
+            for i, (p, r) in enumerate(report):
+                extra = [f"--deep: it {w}" if at < 0 else
+                         f"inside the {'header' if at < DATA_START.get(p, 0) else 'model data' if p in DATA_START else 'file'}: "
+                         f"{w}, at byte {at}"
+                         for w, at in found.get(p, [])]
+                if extra:
+                    if not r:
+                        k = kind(os.path.basename(p))
+                        counts[k] = (counts[k][0], counts[k][1] + 1)
+                    report[i] = (p, r + extra)
+    finally:
+        status.stop()
 
     # The report: the files that need a look, a count of each kind, what the run did, the outcome.
     entries = [(shown(short(os.path.abspath(p), root)), r) for p, r in report if r]
@@ -1107,7 +1273,8 @@ def main():
         print(f"  {count(checked, 'file')} checked, {amount(read)}, in {lasted(time.monotonic() - started)}")
     if deep and jobs:
         rate = amount(int(deep_bytes / deep_seconds)) if deep_seconds > 0 else "?"
-        print(f"  --deep read every byte of {count(len(jobs), 'model file')}: {amount(deep_bytes)} at {rate}/s")
+        print(f"  --deep read every byte of {count(len(jobs), 'model file')}: {amount(deep_bytes)} at {rate}/s"
+              f" with {count(readers, 'reader')}")
     elif deep:
         print("  --deep had no model file to read through")
     if skipped:

@@ -18,6 +18,7 @@ import json
 import os
 import re
 import select
+import signal
 import stat
 import struct
 import subprocess
@@ -706,6 +707,18 @@ class Run(Case):
         self.assertEqual(self.run_script()[0], 2)
         self.assertEqual(self.run_script("--no-such-option", self.folder)[0], 2)
         self.assertEqual(self.run_script(os.path.join(self.folder, "missing"))[0], 2)
+        for jobs in (["--jobs"], ["--jobs", "0"], ["--jobs", "many"], ["--jobs", "-1"], ["--jobs="], ["--jobs=1.5"]):
+            self.assertEqual(self.run_script("--deep", self.folder, *jobs)[0], 2, jobs)
+
+    def test_nothing_but_the_report_is_written_when_piped(self):
+        self.write("m.gguf", gguf(BASE, TWO))
+        code, out, err = self.run_script(self.folder)
+        self.assertEqual((code, err), (0, ""))
+        code, out, err = self.run_script("--deep", self.folder)
+        self.assertEqual(code, 0)
+        self.assertEqual(err.count("\n"), 1)                    # the one line that says what --deep is about to read
+        self.assertNotIn("\r", err)
+        self.assertNotIn("\x1b", err)
 
     def test_other_files_are_counted_and_not_opened(self):
         self.write("weights.bin", PROGRAM)
@@ -888,9 +901,11 @@ class Report(Case):
         self.assertEqual(wsc.bar(look, 2, 0), "#" * 30)
         self.assertEqual(wsc.bar(look, 999, 1), "#" * 29 + "!")         # one to look at always shows
         self.assertEqual(wsc.bar(look, 0, 3), "!" * 30)
-        self.assertFinds(wsc.progress(look, 25 << 30, 100 << 30, 25.0), "######..................", " 25%", "26.8 GB of 107.4 GB",
-                         "1.1 GB/s", "about 75 s left")
-        self.assertFinds(wsc.progress(look, 0, 100, 0), "  0%")
+        self.assertEqual(wsc.progress(look, 25 << 30, 100 << 30, 25.0),
+                         "reading  ####............   25%  26.8 GB of 107.4 GB  1.1 GB/s  75 s left")
+        self.assertFinds(wsc.progress(look, 1 << 30, 100 << 30, 10.0), "16 min left")
+        self.assertEqual(wsc.progress(look, 0, 100, 0), "reading  ................    0%  0 bytes of 100 bytes")
+        self.assertLessEqual(len(wsc.progress(look, 999_900_000_000, 999_900_000_001, 3.0)) + 4, 80)    # fits a terminal 80 wide
         self.assertFinds(wsc.progress(look, 100, 100, 1.0), "100%")
         self.assertNotIn("left", wsc.progress(look, 100, 100, 1.0))
 
@@ -949,6 +964,196 @@ class Deep(Case):
         self.assertFinds(out, "inside the model data: a Windows program, at byte")
 
 
+class Terminal(io.StringIO):
+    """Stands in for a terminal: says it is one, and keeps what is drawn on it."""
+    encoding = "utf-8"
+
+    def isatty(self):
+        return True
+
+
+class Progress(Case):
+    """The line that says what is being done while the run goes on."""
+
+    ESC = "\x1b"
+
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch.dict(os.environ, {"COLUMNS": "60", "TERM": "xterm"})
+        patch.start()
+        self.addCleanup(patch.stop)
+        for name in ("NO_COLOR", "FORCE_COLOR"):
+            os.environ.pop(name, None)
+
+    def plain(self, drawn):
+        return re.sub(self.ESC + r"\[[0-9;?]*[a-zA-Z]", "", drawn)
+
+    def test_a_mark_turns_in_front_of_what_is_being_done(self):
+        screen = Terminal()
+        status = wsc.Status(screen)
+        status.say("checking  file 3", "models/m.gguf")
+        status.start()
+        time.sleep(0.45)
+        status.stop()
+        frames = [f for f in self.plain(screen.getvalue()).split("\r") if f]
+        self.assertGreaterEqual(len(frames), 2)
+        self.assertGreaterEqual(len({f[2] for f in frames}), 2)             # the mark isn't the same every time
+        self.assertTrue(all(f[3:] == " checking  file 3  models/m.gguf" for f in frames), frames)
+        self.assertIn(self.ESC + "[36", screen.getvalue())                  # in color
+        self.assertTrue(screen.getvalue().endswith("\r" + self.ESC + "[K"))  # and the line is wiped when it's over
+
+    def test_plain_marks_and_no_color_when_asked(self):
+        os.environ["NO_COLOR"] = "1"
+        screen = Terminal()
+        screen.encoding = "ascii"
+        status = wsc.Status(screen)
+        status.say("checking")
+        status.start()
+        time.sleep(0.25)
+        status.stop()
+        self.assertTrue(screen.getvalue().isascii())
+        self.assertNotIn(self.ESC + "[36", screen.getvalue())
+
+    def test_a_long_name_is_cut_to_the_width_of_the_terminal(self):
+        status = wsc.Status(Terminal())
+        status.say("checking  file 12", "a/very/long/way/down/" + "x" * 80 + "/model-Q8_0.gguf")
+        line = self.plain(status.line("|"))
+        self.assertLess(len(line.lstrip("\r")), 60)
+        self.assertTrue(line.endswith("model-Q8_0.gguf"))
+        self.assertIn("  ...", line)
+        self.assertIn(self.ESC + "[?7l", status.line("|"))                  # and can't spill onto a second line
+        self.assertTrue(status.line("|").endswith(self.ESC + "[?7h"))
+
+    def test_nothing_is_drawn_where_there_is_no_terminal(self):
+        for stream, term in ((io.StringIO(), "xterm"), (Terminal(), "dumb")):
+            with mock.patch.dict(os.environ, {"TERM": term}):
+                status = wsc.Status(stream)
+                status.say("checking")
+                status.start()
+                time.sleep(0.25)
+                status.stop()
+            self.assertEqual(stream.getvalue(), "")
+            self.assertIsNone(status.thread)
+
+    def test_the_run_says_what_it_is_checking(self):
+        # A name can't steer the terminal from the status line either.
+        self.write("a\x1b[2Jb.gguf", gguf(BASE, TWO))
+        real = wsc.check_gguf
+
+        def slow(path):
+            time.sleep(0.4)
+            return real(path)
+
+        screen, report = Terminal(), io.StringIO()
+        with mock.patch.dict(wsc.KINDS, {".gguf": slow}), mock.patch.object(sys, "stderr", screen), \
+                contextlib.redirect_stdout(report):
+            code = wsc.run([self.folder])
+        self.assertEqual(code, 1)                                           # the name itself is a finding
+        drawn = self.plain(screen.getvalue())
+        self.assertFinds(drawn, "checking  file 1  a<U+001B>[2Jb.gguf")
+        self.assertNotIn(self.ESC + "[2J", screen.getvalue())
+        self.assertNotIn("\r", report.getvalue())                           # none of it is in the report
+        self.assertNotIn("checking", report.getvalue())
+
+
+class Readers(Case):
+    """--jobs: how many readers --deep reads with."""
+
+    def test_one_reader(self):
+        self.write("m.gguf", gguf(BASE, TWO))
+        for args in (("--jobs", "1"), ("--jobs=1",)):
+            code, out, err = self.run_script("--deep", *args, self.folder)
+            self.assertEqual(code, 0)
+            self.assertFinds(out, "--deep read every byte of 1 model file", "with 1 reader")
+            self.assertNotIn("hard disk", err)
+
+    def test_no_more_readers_than_there_is_work_for(self):
+        self.write("m.gguf", gguf(BASE, TWO))
+        code, out, _ = self.run_script("--deep", "--jobs", "64", self.folder)
+        self.assertFinds(out, "with 1 reader")
+
+    def test_any_number_of_readers_finds_the_same(self):
+        # The program lies across the place where one reader's piece ends and the next one's starts.
+        piece, mark = 1 << 16, PROGRAM.index(b"This program")
+        data = b"\x01" * (piece - mark - 10) + PROGRAM + b"\x01" * (3 * piece)
+        path = self.write("m.wav", data)
+        with mock.patch.object(wsc, "PIECE", piece):
+            for readers in (1, 3):
+                found, used = wsc.run_deep([(path, 0)], readers, wsc.Status(io.StringIO()))
+                self.assertEqual(found, {path: [("a Windows program", piece - 10)]}, readers)
+                self.assertEqual(used, readers)
+
+    def test_hard_disks_are_spoken_of_when_there_are_several_readers(self):
+        self.write("m.wav", b"\x01" * 20000)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(wsc, "PIECE", 4096), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            wsc.run(["--deep", "--jobs", "2", self.folder])
+        self.assertFinds(out.getvalue(), "with 2 readers")
+        self.assertFinds(err.getvalue(), "with 2 readers", "on a hard disk, --jobs 1 is faster")
+
+
+def started_by(pid):
+    """The processes that this one started."""
+    listed = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], stdout=subprocess.PIPE).stdout.decode().split("\n")
+    return [int(line.split()[0]) for line in listed if line.split()[1:] == [str(pid)]]
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+class Stopping(Case):
+    """Ctrl-C, or being asked to end, in the middle of --deep: the readers stop at once, and
+    nothing is reported as a result."""
+
+    def stop(self, how, *args):
+        # A file of holes: it takes up no room and takes long enough to read through.
+        probe = self.write("probe", b"")
+        with open(probe, "r+b") as f:
+            f.truncate(64 << 20)
+        if os.stat(probe).st_blocks * 512 > 1 << 20:
+            self.skipTest("a large empty file would take up room here")
+        os.remove(probe)
+        with open(self.write("m.wav", b""), "r+b") as f:
+            f.truncate(8 << 30)
+        proc = subprocess.Popen([sys.executable, "-I", SCRIPT, "--deep"] + list(args) + [self.folder],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        self.assertIn(b"reading every byte", proc.stderr.readline())
+        readers, deadline = [], time.monotonic() + 30
+        while "1" not in args and len(readers) < 2 and time.monotonic() < deadline:
+            time.sleep(0.05)
+            readers = started_by(proc.pid)
+        time.sleep(0.5)
+        proc.send_signal(how)
+        began = time.monotonic()
+        out, err = proc.communicate(timeout=60)
+        self.assertLess(time.monotonic() - began, 5)
+        self.assertEqual(proc.returncode, 130)
+        self.assertEqual(out.strip(), b"")                                  # no report: it would pass for a result
+        self.assertIn(b"stopped before it finished: there is no result", err)
+        self.assertNotIn(b"Traceback", err)
+        deadline = time.monotonic() + 5
+        while any(alive(pid) for pid in readers) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual([pid for pid in readers if alive(pid)], [])
+
+    def test_ctrl_c_with_several_readers(self):
+        self.stop(signal.SIGINT, "--jobs", "4")
+
+    def test_ctrl_c_with_one_reader(self):
+        self.stop(signal.SIGINT, "--jobs", "1")
+
+    def test_asked_to_end(self):
+        self.stop(signal.SIGTERM, "--jobs", "4")
+
+
 class ReadOnly(Case):
     """The checker reads. It may not change the files it's given, in any way."""
 
@@ -990,8 +1195,8 @@ class ReadOnly(Case):
 
 # ---------- the rules the script itself keeps ----------
 
-STANDARD_LIBRARY = {"concurrent", "grp", "itertools", "json", "os", "pwd", "re", "shutil", "stat", "struct", "sys",
-                    "textwrap", "time"}
+STANDARD_LIBRARY = {"grp", "itertools", "json", "multiprocessing", "os", "pwd", "re", "shutil", "signal", "stat", "struct",
+                    "sys", "textwrap", "threading", "time"}
 
 
 class Source(unittest.TestCase):
