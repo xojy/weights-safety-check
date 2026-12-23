@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="683" height="748" viewBox="0 0 683 748" role="img" aria-label="The report of weights-safety-check for a folder of example model files, two of them tampered with">
-<rect width="683" height="748" rx="9" fill="#0d1117" stroke="#30363d"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="683" height="767" viewBox="0 0 683 767" role="img" aria-label="The report of weights-safety-check for a folder of example model files, two of them tampered with">
+<rect width="683" height="767" rx="9" fill="#0d1117" stroke="#30363d"/>
 <circle cx="22" cy="19" r="5.5" fill="#ff5f57"/><circle cx="41" cy="19" r="5.5" fill="#febc2e"/><circle cx="60" cy="19" r="5.5" fill="#28c840"/>
 <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', 'DejaVu Sans Mono', monospace" font-size="13" lengthAdjust="spacingAndGlyphs">
 <text y="60"><tspan x="22.0" textLength="7.8" fill="#6e7681">$</tspan><tspan x="37.6" textLength="390.0" fill="#c9d1d9">python3 -I weights_safety_check.py --deep ~/models</tspan></text>
@@ -30,7 +30,8 @@
 <text y="630"><tspan x="37.6" textLength="179.4" fill="#3fb950">&#x2588;&#x2588;&#x2588;&#x2588;&#x2588;&#x2588;&#x2588;&#x2588;&#x2588;&#x2588;&#x2588;&#x2588;&#x2588;&#x2588;&#x2588;&#x2588;&#x2588;&#x2588;&#x2588;&#x2588;&#x2588;&#x2588;&#x2588;</tspan><tspan x="217.0" textLength="54.6" fill="#ff7b72">&#x2588;&#x2588;&#x2588;&#x2588;&#x2588;&#x2588;&#x2588;</tspan><tspan x="287.2" textLength="62.4" fill="#c9d1d9">7 clean,</tspan><tspan x="357.4" textLength="93.6" fill="#ff7b72">2 to look at</tspan></text>
 <text y="649"><tspan x="37.6" textLength="257.4" fill="#c9d1d9">9 files checked, 4.7 GB, in 7.9 s</tspan></text>
 <text y="668"><tspan x="37.6" textLength="592.8" fill="#c9d1d9">--deep read every byte of 6 model files: 4.7 GB at 597.4 MB/s with 8 readers</tspan></text>
-<text y="687"><tspan x="37.6" textLength="241.8" fill="#6e7681">1 other file left alone: .png 1</tspan></text>
-<text y="725"><tspan x="37.6" textLength="156.0" fill="#ff7b72" font-weight="600">&#x2716; 2 files to look at</tspan></text>
+<text y="687"><tspan x="37.6" textLength="382.2" fill="#6e7681">3 models with no maker's template to compare with</tspan></text>
+<text y="706"><tspan x="37.6" textLength="241.8" fill="#6e7681">1 other file left alone: .png 1</tspan></text>
+<text y="744"><tspan x="37.6" textLength="156.0" fill="#ff7b72" font-weight="600">&#x2716; 2 files to look at</tspan></text>
 </g>
 </svg>
